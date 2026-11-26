@@ -192,6 +192,7 @@ def compter_etiquettes(msp, regles_c, f_mm):
     de chaque menuiserie (dédoublonnées par position), + les arcs d'ouvrant pour contrôle."""
     vus, types, exemples = set(), Counter(), {}
     arcs = [0]
+    positions = []  # (clé, x_mm, y_mm) : une par étiquette retenue
 
     def texte(e):
         try:
@@ -217,6 +218,7 @@ def compter_etiquettes(msp, regles_c, f_mm):
                     continue
                 vus.add(pos)
                 types[cle] += 1
+                positions.append((cle, p.x * f_mm, p.y * f_mm))
                 exemples.setdefault(cle, s_)
             elif t == "ARC" and regles_c["calque_menuiserie"].search(lay) and not regles_c["exclure"].search(lay):
                 arcs[0] += 1
@@ -227,7 +229,7 @@ def compter_etiquettes(msp, regles_c, f_mm):
                     pass
 
     visiter(list(msp))
-    return types, exemples, arcs[0]
+    return types, exemples, arcs[0], positions
 
 
 def regrouper(points, ecart):
@@ -307,6 +309,165 @@ def distance_boite(x, y, bx0, by0, bx1, by1):
 
 
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Acoustique : traits de couleur tracés le long des façades (« DnT,A,tr ≥ 36 dB »)
+# Règle B.E.M. : chaque menuiserie prend la valeur du trait de sa façade.
+# --------------------------------------------------------------------------
+TEXTE_DB = re.compile(r"DnT\W{0,6}A?\W{0,3}tr\W{0,6}(\d{2})\s*dB|(\d{2})\s*dB\b", re.I)
+ACOU = {
+    "legende_mm": 3000,    # distance max texte « XX dB » -> trait coloré pour lire la légende
+    "accroche_mm": 1500,   # étiquette -> géométrie de menuiserie (position réelle de la fenêtre)
+    "doute_mm": 1000,      # deux traits de valeurs différentes à moins de 1 m d'écart = douteux
+    "max_mm": 20000,       # au-delà, la fenêtre n'est le long d'aucun trait (le contour est
+                           # souvent tracé à plusieurs mètres du bâtiment)
+    "pastille_mm": 8000,   # petit rectangle fermé = case de légende, pas une façade
+}
+
+
+def _couleur(e):
+    """Famille de couleur du trait (bleu, vert, magenta…), quelle que soit la teinte exacte
+    (couleur d'index AutoCAD ou couleur vraie). None pour noir / blanc / gris / DuCalque."""
+    import colorsys
+    from ezdxf import colors
+    tc = e.dxf.get("true_color")
+    if tc is not None:
+        rgb = ((tc >> 16) & 255, (tc >> 8) & 255, tc & 255)
+    else:
+        col = e.dxf.get("color", 256)
+        if col in (0, 7, 256):
+            return None
+        rgb = colors.aci2rgb(col)
+    h, s_, v = colorsys.rgb_to_hsv(*(c / 255 for c in rgb))
+    if s_ < 0.35 or v < 0.3:
+        return None
+    h *= 360
+    for limite, nom in ((15, "rouge"), (45, "orange"), (70, "jaune"), (160, "vert"),
+                        (200, "cyan"), (260, "bleu"), (345, "magenta"), (361, "rouge")):
+        if h < limite:
+            return nom
+
+
+def _nom_couleur(cle):
+    return cle
+
+
+def _dist_seg(p, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    L = dx * dx + dy * dy
+    t = 0 if L == 0 else max(0, min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L))
+    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
+
+
+def _traits_colores(msp, f_mm):
+    segs = []
+    for e in msp.query("LINE LWPOLYLINE"):
+        cle = _couleur(e)
+        if not cle:
+            continue
+        if e.dxftype() == "LINE":
+            pts = [(e.dxf.start.x, e.dxf.start.y), (e.dxf.end.x, e.dxf.end.y)]
+        else:
+            pts = [(q[0], q[1]) for q in e.get_points()]
+            if e.closed and pts:
+                pts.append(pts[0])
+        pts = [(x * f_mm, y * f_mm) for x, y in pts]
+        xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+        pastille = (e.dxftype() == "LWPOLYLINE" and e.closed
+                    and math.hypot(max(xs) - min(xs), max(ys) - min(ys)) < ACOU["pastille_mm"])
+        segs += [(a, b, cle, pastille) for a, b in zip(pts, pts[1:])]
+    return segs
+
+
+def _points_menuiserie(msp, regles_c, f_mm):
+    """Points de la géométrie des menuiseries extérieures (arcs, traits), pour placer
+    chaque étiquette sur sa vraie fenêtre."""
+    out = []
+
+    def visiter(ents, calque="0", prof=0):
+        for e in ents:
+            lay = e.dxf.layer if e.dxf.layer != "0" else calque
+            t = e.dxftype()
+            if regles_c["calque_menuiserie"].search(lay) and not regles_c["exclure"].search(lay):
+                if t == "ARC":
+                    out.append((e.dxf.center.x * f_mm, e.dxf.center.y * f_mm))
+                elif t == "LINE":
+                    out.append(((e.dxf.start.x + e.dxf.end.x) / 2 * f_mm, (e.dxf.start.y + e.dxf.end.y) / 2 * f_mm))
+            if t == "INSERT" and prof < 12:
+                try:
+                    visiter(list(e.virtual_entities()), lay, prof + 1)
+                except Exception:
+                    pass
+    visiter(list(msp))
+    return out
+
+
+def acoustique(msp, f_mm, regles_c, fenetres, accrocher):
+    """fenetres = [(clé, x_mm, y_mm, multiplicateur)]. Renvoie None si le plan n'a pas
+    de légende acoustique (aucun texte « XX dB » à côté d'un trait de couleur)."""
+    segs = _traits_colores(msp, f_mm)
+    if not segs:
+        return None
+    # 1) Légende : chaque texte « DnT ≥ XX dB » donne la valeur du trait coloré le plus proche
+    votes = defaultdict(Counter)
+    for e in msp.query("TEXT MTEXT"):
+        try:
+            t = " ".join((e.plain_text() if e.dxftype() == "MTEXT" else e.dxf.text).split())
+        except Exception:
+            continue
+        m = TEXTE_DB.search(t)
+        if not m:
+            continue
+        val = int(m.group(1) or m.group(2))
+        p = (e.dxf.insert.x * f_mm, e.dxf.insert.y * f_mm)
+        d, cle = min((_dist_seg(p, a, b), k) for a, b, k, _ in segs)
+        if d <= ACOU["legende_mm"]:
+            votes[cle][val] += 1
+    legende = {cle: c.most_common(1)[0][0] for cle, c in votes.items()}
+    if not legende:
+        return None
+    alertes = [f"Couleur {_nom_couleur(k)} associée à plusieurs valeurs ({dict(c)}) : {legende[k]} dB retenu."
+               for k, c in votes.items() if len(c) > 1]
+    traits = [(a, b, legende[k]) for a, b, k, pastille in segs if k in legende and not pastille]
+
+    # 2) Position réelle de chaque fenêtre (plans à étiquettes : géométrie la plus proche)
+    geo = _points_menuiserie(msp, regles_c, f_mm) if accrocher else []
+
+    par_type = defaultdict(Counter)
+    douteux = []
+    for cle, x, y, mult in fenetres:
+        p = (x, y)
+        if geo:
+            g = min(geo, key=lambda q: math.hypot(q[0] - x, q[1] - y))
+            if math.hypot(g[0] - x, g[1] - y) <= ACOU["accroche_mm"]:
+                p = g
+        best = {}
+        for a, b, v in traits:
+            d = _dist_seg(p, a, b)
+            if d < best.get(v, float("inf")):
+                best[v] = d
+        tri = sorted(best.items(), key=lambda kv: kv[1])
+        if tri[0][1] > ACOU["max_mm"]:
+            par_type[cle]["sans_trait"] += mult
+            continue
+        val = tri[0][0]
+        proches = [v for v, d in tri if d - tri[0][1] < ACOU["doute_mm"]]
+        if len(proches) > 1:
+            val = max(proches)  # règle pessimiste : la valeur la plus exigeante
+            par_type[cle]["a_verifier"] += mult
+            douteux.append({"type": cle, "valeurs": sorted(proches), "retenu": val,
+                            "x_m": round(x / 1000, 1), "y_m": round(y / 1000, 1)})
+        par_type[cle][str(val)] += mult
+    sans = sum(c["sans_trait"] for c in par_type.values())
+    if sans:
+        alertes.append(f"{sans} menuiserie(s) loin de tout trait acoustique : valeur inconnue.")
+    return {
+        "legende": {f"{v} dB": _nom_couleur(k) for k, v in sorted(legende.items(), key=lambda kv: -kv[1])},
+        "par_type": {k: dict(v) for k, v in sorted(par_type.items())},
+        "douteux": douteux,
+        "alertes": alertes,
+    }
+
+
 def analyser(chemin, regles=None, nom_fichier=None):
     regles = {**REGLES_DEFAUT, **(regles or {})}
     nom_fichier = nom_fichier or chemin.replace("\\", "/").split("/")[-1]
@@ -412,7 +573,7 @@ def analyser(chemin, regles=None, nom_fichier=None):
     # ---- Méthode 2 : étiquettes, si les blocs ne donnent rien d'exploitable
     methode = "blocs"
     total_blocs = sum(v["quantite"] for v in totaux.values())
-    etiq, exemples, arcs = compter_etiquettes(msp, c.r, c.f_mm)
+    etiq, exemples, arcs, pos_etiq = compter_etiquettes(msp, c.r, c.f_mm)
     total_etiq = sum(etiq.values())
     ignore_fichier = bool(niveau_fichier and c.r["zone_ignoree"].search(niveau_fichier))
     if total_etiq >= 3 and total_blocs < max(3, 0.3 * total_etiq) and not ignore_fichier:
@@ -426,8 +587,27 @@ def analyser(chemin, regles=None, nom_fichier=None):
         c.alertes = [a for a in c.alertes if "Aucune menuiserie reconnue" not in a and "HORS bloc" not in a]
         c.alertes.append(f"Plan sans blocs de menuiseries : comptage par étiquettes (« {next(iter(exemples.values()))} »…). "
                          f"Une menuiserie sans étiquette n'est pas comptée. Contrôle : {arcs} arcs d'ouvrant sur le calque menuiseries.")
+        fenetres = [(cle, x, y, mult) for cle, x, y in pos_etiq]
+    else:
+        fenetres = []
+        for z in zones:
+            if z["ignoree"]:
+                continue
+            for i in z["indices"]:
+                it = c.items[i]; a = it["attributs"]
+                rep = a.get("REPERE") or it["bloc"]
+                larg = a.get("LARGEUR") or a.get("L"); haut = a.get("HAUTEUR") or a.get("H")
+                fenetres.append((f"{rep} {larg}x{haut}" if larg and haut else rep, it["x"], it["y"], z["multiplicateur"]))
+
+    acou = None
+    if fenetres and not ignore_fichier:
+        try:
+            acou = acoustique(msp, c.f_mm, c.r, fenetres, accrocher=(methode == "etiquettes"))
+        except Exception as e:  # l'acoustique ne doit jamais casser le comptage
+            c.alertes.append(f"Lecture acoustique impossible : {str(e)[:120]}")
 
     return {
+        "acoustique": acou,
         "methode": methode,
         "etiquettes": dict(sorted(etiq.items())),
         "fichier": nom_fichier,

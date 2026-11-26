@@ -17,7 +17,7 @@ n8n ne sait pas lire les DWG : il envoie le DCE à ce service, qui renvoie le co
 
 | Fichier | Contenu |
 |---|---|
-| `compter_menuiseries.py` | Lecture DXF (ezdxf) et comptage : par blocs, ou par étiquettes « PF 1 (100x210) ». |
+| `compter_menuiseries.py` | Lecture DXF (ezdxf) et comptage : par blocs, ou par étiquettes « PF 1 (100x210) ». Acoustique : lit les traits de couleur du dessinateur (légende « DnT,A,tr ≥ XX dB » lue sur le plan) et donne à chaque menuiserie la valeur du trait de sa façade ; jonction de deux traits = valeur la plus haute, signalée. |
 | `dce.py` | Tri des pièces du DCE (plans par niveau, CCTP, DPGF, carnet, études). |
 | `lien.py` | Téléchargement depuis un lien Dropbox ou WeTransfer. |
 | `app.py` | Serveur HTTP et endpoints. |
