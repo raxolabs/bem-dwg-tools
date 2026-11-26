@@ -123,7 +123,7 @@ def extraire_zip(data, dossier, prefixe="", profondeur=0, total=None):
             dest = os.path.join(dossier, f"{len(os.listdir(dossier)):05d}{os.path.splitext(nom)[1].lower()}")
             with open(dest, "wb") as f:
                 f.write(contenu)
-            fichiers.append((chemin_logique, dest))
+            fichiers.append((chemin_logique, dest, info.date_time, info.file_size))
     return fichiers
 
 
@@ -159,18 +159,33 @@ def traiter_dce(data, compter):
     """`compter(chemin_fichier, nom_logique)` -> résultat du comptage (dict)."""
     with tempfile.TemporaryDirectory() as d:
         fichiers = extraire_zip(data, d)
-        classes, lot = classer([c for c, _ in fichiers])
+        classes, lot = classer([f[0] for f in fichiers])
         res = {"lot_detecte": lot, "comptages": [], "documents": [], "fichiers": [], "alertes": []}
-        noms_plans_vus = set()
-        for logique, physique in sorted(fichiers):
+        # Plans en double (même nom de fichier, ex. deux versions du même niveau) :
+        # on garde le plus récent (date dans le zip), à égalité le plus gros.
+        retenu = {}
+        for logique, physique, date, taille in fichiers:
+            if classes[logique][0] == "plan":
+                cle = os.path.basename(logique).lower()
+                if cle not in retenu or (date, taille) > retenu[cle][1:]:
+                    retenu[cle] = (logique, date, taille)
+        doublons = {}
+        for logique, physique, date, taille in fichiers:
+            cle = os.path.basename(logique).lower()
+            if classes[logique][0] == "plan" and retenu[cle][0] != logique:
+                doublons.setdefault(cle, []).append(logique)
+        for cle, autres in doublons.items():
+            d = retenu[cle][1]
+            res["alertes"].append(f"Plan en plusieurs versions : « {retenu[cle][0]} » ({d[2]:02d}/{d[1]:02d}/{d[0]}) compté, "
+                                  f"version plus ancienne ignorée : {', '.join(autres)}.")
+        for logique, physique, date, taille in sorted(fichiers):
             cat, raison = classes[logique]
             nom = os.path.basename(logique)
-            if cat == "plan" and nom.lower() in noms_plans_vus:
-                cat, raison = "ignore", "doublon d'un plan déjà compté"
+            if cat == "plan" and retenu[nom.lower()][0] != logique:
+                cat, raison = "ignore", "ancienne version d'un plan (une version plus récente est comptée)"
             entree = {"chemin": logique, "categorie": cat, "raison": raison}
             try:
                 if cat == "plan":
-                    noms_plans_vus.add(nom.lower())
                     r = compter(physique, nom)
                     r["chemin"] = logique
                     res["comptages"].append(r)
